@@ -11,6 +11,7 @@ import sawSite from './data/saw-terminal.json';
 import kizSite from './data/kizkulesi-site.json';
 import fbSite from './data/saracoglu-site.json';
 import {createBuildingMask} from './building-mask.js';
+import {courthouses,courthouseTrip,directionsUrl,stationAddress} from './courthouse-routes.js';
 import {buildRouteGraph,planRoute,routeGeometry} from './route-planner.js';
 import {createUndergroundLayer,pointDepths} from './underground.js';
 import {readUrlState,writeUrlState} from './url-state.js';
@@ -85,7 +86,7 @@ const initialUrlState=readUrlState(location.href);
 let lastRoute=null,urlSyncReady=false;
 function syncUrl(){if(!urlSyncReady)return;try{history.replaceState(null,'',writeUrlState(location.href,{line:routeActive?null:activeLine,from:routeActive?lastRoute?.from:null,to:routeActive?lastRoute?.to:null,underground:undergroundOn}));}catch{}}
 function setRouteEnd(which,name){
- setMode(true);$(which==='from'?'#route-from':'#route-to').value=name;
+ setMode(true);setRouteKind(false);$(which==='from'?'#route-from':'#route-to').value=name;
  if($('#route-from').value&&$('#route-to').value)$('#route-form').requestSubmit();else $(which==='from'?'#route-to':'#route-from').focus();
 }
 function metersPerPixel(){return 40075016.686*Math.cos(ORIGIN[1]*Math.PI/180)/(512*2**(Math.round(map.getZoom()*4)/4));}
@@ -109,11 +110,50 @@ function setMode(route){
  document.body.classList.toggle('mode-route',route);
  $('#tab-lines').setAttribute('aria-selected',String(!route));$('#tab-route').setAttribute('aria-selected',String(route));
  $('#route-panel').hidden=!route;setPanel(false);
- if(route){if(activeLine)focusLine(null,false);$('#route-from').focus();}
+ if(route){if(activeLine)focusLine(null,false);$(courtMode()?'#court-from':'#route-from').focus();}
 }
 $('#tab-lines').onclick=()=>setMode(false);
 $('#tab-route').onclick=()=>setMode(true);
-$('#route-swap').onclick=()=>{const a=$('#route-from').value;$('#route-from').value=$('#route-to').value;$('#route-to').value=a;};
+const courtMode=()=>$('#route-mode').value==='court';
+const routeInputs=()=>courtMode()?[$('#court-from'),$('#court-to')]:[$('#route-from'),$('#route-to')];
+for(const [id,label] of [['#court-from','Başlangıç binasını seçin'],['#court-to','Varış binasını seçin']]){
+ const menu=$(id);menu.add(new Option(label,''));
+ for(const court of [...courthouses].sort((a,b)=>a.name.localeCompare(b.name,'tr')))menu.add(new Option(court.name,court.id));
+ menu.addEventListener('change',clearRoute);
+}
+function setRouteKind(isCourt){
+ $('#route-mode').value=isCourt?'court':'station';
+ $('#station-note').hidden=isCourt;
+ for(const side of ['from','to']){
+  for(const [id,shown] of [[`route-${side}`,!isCourt],[`court-${side}`,isCourt]]){
+   const el=document.getElementById(id);el.hidden=!shown;el.disabled=!shown;el.required=shown;
+  }
+  $(`label[for="route-${side}"], label[for="court-${side}"]`).htmlFor=`${isCourt?'court':'route'}-${side}`;
+ }
+ clearRoute();
+}
+$('#route-mode').onchange=()=>setRouteKind(courtMode());
+$('#route-swap').onclick=()=>{const [a,b]=routeInputs();[a.value,b.value]=[b.value,a.value];clearRoute();};
+function externalLink(label,url){
+ const link=document.createElement('a');link.textContent=label;link.href=url;link.target='_blank';link.rel='noopener noreferrer';return link;
+}
+function courtDetails(trip,withWalking=false){
+ const box=document.createElement('div');box.className='court-details';
+ for(const [which,court] of [['Kalkış',trip.from],['Varış',trip.to]]){
+  const p=document.createElement('p');p.textContent=`${which}: ${court.name}`;
+  const address=document.createElement('small');address.textContent=`${court.address} · `;address.append(externalLink('Resmî adres',court.source));p.append(address);
+  if(withWalking){
+   const stop=stationAddress(court.station);
+   const [a,b]=which==='Kalkış'?[court.address,stop]:[stop,court.address];
+   const walk=document.createElement('small');
+   walk.append(externalLink(which==='Kalkış'?`Binadan ${court.station} durağına yürüyüş`:`${court.station} durağından binaya yürüyüş`,directionsUrl(a,b,'walking')));
+   p.append(walk);
+  }
+  box.append(p);
+ }
+ box.append(externalLink('Kapıdan kapıya toplu taşıma · Google Haritalar',trip.external));
+ return box;
+}
 function clearRoute(){
  routeActive=false;lastRoute=null;$('#route-result').replaceChildren();$('#route-clear').hidden=true;
  map.getSource('route')?.setData({type:'FeatureCollection',features:[]});updateFilters();syncUrl();
@@ -121,16 +161,26 @@ function clearRoute(){
 $('#route-clear').onclick=clearRoute;
 $('#route-form').onsubmit=e=>{
  e.preventDefault();
- const out=$('#route-result');out.replaceChildren();
+ clearRoute();
+ const out=$('#route-result');
  const fail=msg=>{const p=document.createElement('p');p.className='error';p.textContent=msg;out.append(p);};
- if(!routeGraph)return fail('Ağ verisi henüz hazır değil.');
+ const [fromInput,toInput]=routeInputs();
+ const trip=courtMode()?courthouseTrip(fromInput.value,toInput.value):null;
+ if(courtMode()&&!trip)return fail('İki farklı adliye binası seçin.');
+ const alternative=msg=>{
+  if(!trip)return fail(msg);
+  const p=document.createElement('p');p.className='route-note';p.textContent=msg;
+  out.append(p,courtDetails(trip));$('#route-clear').hidden=false;
+ };
+ if(trip&&(!trip.from.station||!trip.to.station))return alternative('Bu bina çifti için haritada doğrulanmış durak bağlantısı yok. Kapıdan kapıya toplu taşıma seçeneğini aşağıdan açabilirsiniz.');
+ if(!routeGraph||!map.getSource('route'))return alternative('Harita ağı henüz hazır değil.');
  let r;
- try{r=planRoute(routeGraph,$('#route-from').value,$('#route-to').value);}catch(err){return fail(`${err.message}. Listeden bir durak seçin.`);}
- if(!r)return fail('Bu iki durak arasında raylı bağlantı bulunamadı (yürüme aktarmaları hesaplanmaz).');
- if(!r.legs.length)return fail('Başlangıç ve varış aynı aktarma noktası.');
+ try{r=planRoute(routeGraph,trip?.from.station??fromInput.value,trip?.to.station??toInput.value);}catch(err){return alternative(trip?'Adliye durakları arasında harita rotası bulunamadı.':`${err.message}. Listeden bir durak seçin.`);}
+ if(!r)return alternative('Bu iki durak arasında harita rotası bulunamadı.');
+ if(!r.legs.length)return alternative('Başlangıç ve varış aynı aktarma noktası.');
  const lineById=Object.fromEntries(lines.map(l=>[l.id,l]));
  const summary=document.createElement('p');summary.className='summary';
- summary.textContent=`${r.from} → ${r.to} · ${r.transfers?`${r.transfers} aktarma`:'aktarmasız'} · ${r.stops} durak`;
+ summary.textContent=`${trip?'En az aktarmalı ağ rotası: ':''}${r.from} → ${r.to} · ${r.transfers?`${r.transfers} aktarma`:'aktarmasız'} · ${r.stops} durak`;
  const ol=document.createElement('ol');
  const features=[];
  const legCoords=r.legs.map(leg=>routeGeometry(routeGraph,leg));
@@ -152,9 +202,9 @@ $('#route-form').onsubmit=e=>{
   features.push({type:'Feature',properties:{name:leg.from,kind:i?'transfer':'start'},geometry:{type:'Point',coordinates:coords[0]}});
   if(i===r.legs.length-1)features.push({type:'Feature',properties:{name:leg.to,kind:'end'},geometry:{type:'Point',coordinates:coords.at(-1)}});
  });
- const note=document.createElement('p');note.className='route-est';note.textContent=`Tahmini süre: ${est.rideMinutes} dk yolculuk${est.transferMinutes?` + ${est.transferMinutes} dk aktarma payı`:''}. Bekleme süresi dahil değil; hızlar İBB GTFS verisinden.`;
- out.append(summary,ol,note);$('#route-clear').hidden=false;
- routeActive=true;lastRoute={from:r.from,to:r.to};$('#route-from').value=r.from;$('#route-to').value=r.to;selected>=0&&select(-1);syncUrl();
+ const note=document.createElement('p');note.className='route-est';note.textContent=`Tahmini süre: ${est.rideMinutes} dk yolculuk${est.transferMinutes?` + ${est.transferMinutes} dk aktarma payı`:''}. Durak ile bina arasındaki yürüyüş ve bekleme dahil değil; hızlar İBB GTFS verisinden.`;
+ out.append(summary,ol,note);if(trip)out.append(courtDetails(trip,true));$('#route-clear').hidden=false;
+ routeActive=true;lastRoute=trip?null:{from:r.from,to:r.to};if(!trip){fromInput.value=r.from;toInput.value=r.to;}selected>=0&&select(-1);syncUrl();
  if(innerWidth<=700)$('#route-result').scrollIntoView({block:'nearest'});
  map.getSource('route').setData({type:'FeatureCollection',features});
  updateFilters();
